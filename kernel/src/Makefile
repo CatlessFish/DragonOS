@@ -165,3 +165,6 @@ clean:
 .PHONY: check
 check:
 	RUSTFLAGS="$(RUSTFLAGS)" cargo $(TOOLCHAIN) $(CARGO_ZBUILD) check --workspace --message-format=json --target $(TARGET_JSON)
+
+check-rapx:
+	RUSTFLAGS="$(RUSTFLAGS)" cargo $(TOOLCHAIN) $(CARGO_ZBUILD) rapx -F -M -- --workspace --target x86_64-unknown-none

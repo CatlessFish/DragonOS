@@ -39,6 +39,9 @@ endif
 check: ECHO
 	$(MAKE) -C src check ARCH=$(ARCH)
 
+check-rapx:
+	$(MAKE) -C src check-rapx ARCH=$(ARCH)
+
 test:
 # 测试内核库
 	RUSTFLAGS="$(RUSTFLAGS)" cargo +nightly-2025-08-10 test --workspace --exclude dragonos_kernel
