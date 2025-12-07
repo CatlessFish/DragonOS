@@ -14,11 +14,20 @@ use system_error::SystemError;
 use crate::{
     arch::mm::LockedFrameAllocator,
     driver::base::device::device_number::DeviceNumber,
-    filesystem::vfs::{
-        mount::{MountFlags, MountPath},
-        syscall::RenameFlags,
-        vcore::generate_inode_id,
-        FileType,
+    filesystem::{
+        procfs::{
+            proc_thread_self_ns::{
+                current_thread_self_ns_ino, open_thread_self_ns_file, read_thread_self_ns_link,
+                ThreadSelfNsFileType,
+            },
+            sys::sysctl::PrintkSysctl,
+        },
+        vfs::{
+            mount::{MountFlags, MountPath},
+            syscall::RenameFlags,
+            vcore::generate_inode_id,
+            FileType,
+        },
     },
     libs::{
         once::Once,
@@ -31,70 +40,64 @@ use crate::{
 };
 
 use super::vfs::{
-    file::{FileMode, FilePrivateData},
-    syscall::ModeType,
+    file::{FileFlags, FilePrivateData, NamespaceFilePrivateData},
     utils::DName,
-    FileSystem, FsInfo, IndexNode, InodeId, Magic, Metadata, SuperBlock,
+    FileSystem, FsInfo, IndexNode, InodeFlags, InodeId, InodeMode, Magic, Metadata, SuperBlock,
 };
 
+pub mod klog;
 pub mod kmsg;
-pub mod log;
 mod proc_cpuinfo;
 mod proc_mounts;
+mod proc_thread_self_ns;
 mod proc_version;
+mod procfs_setup;
+mod sys;
 mod syscall;
 
 /// @brief 进程文件类型
 /// @usage 用于定义进程文件夹下的各类文件类型
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum ProcFileType {
     ///展示进程状态信息
-    ProcStatus = 0,
+    ProcStatus,
     /// meminfo
-    ProcMeminfo = 1,
+    ProcMeminfo,
     /// kmsg
-    ProcKmsg = 2,
+    ProcKmsg,
     /// 可执行路径
-    ProcExe = 3,
+    ProcExe,
     /// /proc/mounts
-    ProcSelf = 4,
-    ProcFdDir = 5,
-    ProcFdFile = 6,
-    ProcMounts = 7,
+    ProcSelf,
+    ProcFdDir,
+    ProcFdFile,
+    /// /proc/<pid>/fdinfo 目录
+    ProcFdInfoDir,
+    /// /proc/<pid>/fdinfo/<fd> 文件
+    ProcFdInfoFile,
+    ProcMounts,
     /// /proc/version
-    ProcVersion = 8,
+    ProcVersion,
     /// /proc/cpuinfo
-    ProcCpuinfo = 9,
+    ProcCpuinfo,
+    /// /proc/thread-self/ns itself
+    ProcThreadSelfNsRoot,
+    /// /proc/thread-self/ns/* namespace files
+    ProcThreadSelfNsChild(ThreadSelfNsFileType),
+    /// /proc/sys/kernel/printk
+    ProcSysKernelPrintk,
     //todo: 其他文件类型
     ///默认文件类型
     Default,
 }
 
-impl From<u8> for ProcFileType {
-    fn from(value: u8) -> Self {
-        match value {
-            0 => ProcFileType::ProcStatus,
-            1 => ProcFileType::ProcMeminfo,
-            2 => ProcFileType::ProcKmsg,
-            3 => ProcFileType::ProcExe,
-            4 => ProcFileType::ProcSelf,
-            5 => ProcFileType::ProcFdDir,
-            6 => ProcFileType::ProcFdFile,
-            7 => ProcFileType::ProcMounts,
-            8 => ProcFileType::ProcVersion,
-            9 => ProcFileType::ProcCpuinfo,
-            _ => ProcFileType::Default,
-        }
-    }
-}
 /// @brief 创建 ProcFS 文件的参数结构体
 #[derive(Debug, Clone)]
 pub struct ProcFileCreationParams<'a> {
     pub parent: Arc<dyn IndexNode>,
     pub name: &'a str,
     pub file_type: FileType,
-    pub mode: ModeType,
+    pub mode: InodeMode,
     pub pid: Option<RawPid>,
     pub ftype: ProcFileType,
     pub data: Option<&'a str>,
@@ -112,7 +115,7 @@ pub struct ProcFileCreationParamsBuilder<'a> {
     parent: Option<Arc<dyn IndexNode>>,
     name: Option<&'a str>,
     file_type: Option<FileType>,
-    mode: Option<ModeType>,
+    mode: Option<InodeMode>,
     pid: Option<RawPid>,
     ftype: Option<ProcFileType>,
     data: Option<&'a str>,
@@ -135,7 +138,7 @@ impl<'a> ProcFileCreationParamsBuilder<'a> {
         self
     }
 
-    pub fn mode(mut self, mode: ModeType) -> Self {
+    pub fn mode(mut self, mode: InodeMode) -> Self {
         self.mode = Some(mode);
         self
     }
@@ -160,7 +163,7 @@ impl<'a> ProcFileCreationParamsBuilder<'a> {
             parent: self.parent.ok_or(SystemError::EINVAL)?,
             name: self.name.ok_or(SystemError::EINVAL)?,
             file_type: self.file_type.ok_or(SystemError::EINVAL)?,
-            mode: self.mode.unwrap_or(ModeType::S_IRUGO),
+            mode: self.mode.unwrap_or(InodeMode::S_IRUGO),
             pid: self.pid,
             ftype: self.ftype.ok_or(SystemError::EINVAL)?,
             data: self.data,
@@ -170,7 +173,6 @@ impl<'a> ProcFileCreationParamsBuilder<'a> {
 
 /// @brief 节点私有信息结构体
 /// @usage 用于传入各类文件所需的信息
-#[derive(Debug)]
 pub struct InodeInfo {
     ///进程的pid
     pid: Option<RawPid>,
@@ -178,7 +180,20 @@ pub struct InodeInfo {
     ftype: ProcFileType,
     /// 文件描述符
     fd: i32,
+    /// 对于 /proc/self/fd/N 这种魔法链接，存储原始文件的 inode
+    target_inode: Option<Arc<dyn IndexNode>>,
     // 其他需要传入的信息在此定义
+}
+
+impl core::fmt::Debug for InodeInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InodeInfo")
+            .field("pid", &self.pid)
+            .field("ftype", &self.ftype)
+            .field("fd", &self.fd)
+            .field("target_inode", &self.target_inode.is_some())
+            .finish()
+    }
 }
 
 /// @brief procfs的inode名称的最大长度
@@ -516,7 +531,10 @@ impl FileSystem for ProcFS {
 
 impl ProcFS {
     #[inline(never)]
-    fn create_proc_file(&self, params: ProcFileCreationParams) -> Result<(), SystemError> {
+    pub(crate) fn create_proc_file(
+        &self,
+        params: ProcFileCreationParams,
+    ) -> Result<(), SystemError> {
         let binding = params
             .parent
             .create(params.name, params.file_type, params.mode)?;
@@ -559,17 +577,19 @@ impl ProcFS {
                     ctime: PosixTimeSpec::default(),
                     btime: PosixTimeSpec::default(),
                     file_type: FileType::Dir,
-                    mode: ModeType::from_bits_truncate(0o555),
+                    mode: InodeMode::from_bits_truncate(0o555),
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
                     raw_dev: DeviceNumber::default(),
+                    flags: InodeFlags::empty(),
                 },
                 fs: Weak::default(),
                 fdata: InodeInfo {
                     pid: None,
                     ftype: ProcFileType::Default,
                     fd: -1,
+                    target_inode: None,
                 },
                 dname: DName::default(),
             })));
@@ -587,102 +607,11 @@ impl ProcFS {
         // 释放锁
         drop(root_guard);
 
-        // 创建meminfo文件
-        let meminfo_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("meminfo")
-            .file_type(FileType::File)
-            .mode(ModeType::from_bits_truncate(0o444))
-            .ftype(ProcFileType::ProcMeminfo)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(meminfo_params)
-            .unwrap_or_else(|_| panic!("create meminfo error"));
+        // 创建根目录下的所有文件
+        result.create_root_files();
 
-        // 创建kmsg文件
-        let kmsg_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("kmsg")
-            .file_type(FileType::File)
-            .mode(ModeType::from_bits_truncate(0o444))
-            .ftype(ProcFileType::ProcKmsg)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(kmsg_params)
-            .unwrap_or_else(|_| panic!("create kmsg error"));
-        // 这个文件是用来欺骗Aya框架识别内核版本
-        /* On Ubuntu LINUX_VERSION_CODE doesn't correspond to info.release,
-         * but Ubuntu provides /proc/version_signature file, as described at
-         * https://ubuntu.com/kernel, with an example contents below, which we
-         * can use to get a proper LINUX_VERSION_CODE.
-         *
-         *   Ubuntu 5.4.0-12.15-generic 5.4.8
-         *
-         * In the above, 5.4.8 is what kernel is actually expecting, while
-         * uname() call will return 5.4.0 in info.release.
-         */
-        let version_signature_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("version_signature")
-            .file_type(FileType::File)
-            .ftype(ProcFileType::Default)
-            .data("DragonOS 6.0.0-generic 6.0.0\n")
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(version_signature_params)
-            .unwrap_or_else(|_| panic!("create version_signature error"));
-
-        let mounts_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("mounts")
-            .file_type(FileType::File)
-            .ftype(ProcFileType::ProcMounts)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(mounts_params)
-            .unwrap_or_else(|_| panic!("create mounts error"));
-
-        // 创建 version 文件
-        let version_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("version")
-            .file_type(FileType::File)
-            .mode(ModeType::from_bits_truncate(0o444))
-            .ftype(ProcFileType::ProcVersion)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(version_params)
-            .unwrap_or_else(|_| panic!("create version error"));
-
-        // 创建 cpuinfo 文件
-        let cpuinfo_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("cpuinfo")
-            .file_type(FileType::File)
-            .mode(ModeType::from_bits_truncate(0o444))
-            .ftype(ProcFileType::ProcCpuinfo)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(cpuinfo_params)
-            .unwrap_or_else(|_| panic!("create cpuinfo error"));
-
-        let self_params = ProcFileCreationParams::builder()
-            .parent(result.root_inode())
-            .name("self")
-            .file_type(FileType::SymLink)
-            .mode(ModeType::from_bits_truncate(0o555))
-            .ftype(ProcFileType::ProcSelf)
-            .build()
-            .unwrap();
-        result
-            .create_proc_file(self_params)
-            .unwrap_or_else(|_| panic!("create self error"));
+        // 创建 thread-self 目录结构
+        result.create_thread_self_directories();
 
         return result;
     }
@@ -696,15 +625,11 @@ impl ProcFS {
         let pid_dir = inode.create(
             &pid.to_string(),
             FileType::Dir,
-            ModeType::from_bits_truncate(0o555),
+            InodeMode::from_bits_truncate(0o555),
         )?;
         // 创建相关文件
         // status文件
-        let status_binding = pid_dir.create(
-            "status",
-            FileType::File,
-            ModeType::from_bits_truncate(0o444),
-        )?;
+        let status_binding = pid_dir.create("status", FileType::File, InodeMode::S_IRUGO)?;
         let status_file: &LockedProcFSInode = status_binding
             .as_any_ref()
             .downcast_ref::<LockedProcFSInode>()
@@ -713,12 +638,8 @@ impl ProcFS {
         status_file.0.lock().fdata.ftype = ProcFileType::ProcStatus;
 
         // exe文件
-        let exe_binding = pid_dir.create_with_data(
-            "exe",
-            FileType::SymLink,
-            ModeType::from_bits_truncate(0o444),
-            0,
-        )?;
+        let exe_binding =
+            pid_dir.create_with_data("exe", FileType::SymLink, InodeMode::S_IRUGO, 0)?;
         let exe_file = exe_binding
             .as_any_ref()
             .downcast_ref::<LockedProcFSInode>()
@@ -727,9 +648,21 @@ impl ProcFS {
         exe_file.0.lock().fdata.ftype = ProcFileType::ProcExe;
 
         // fd dir
-        let fd = pid_dir.create("fd", FileType::Dir, ModeType::from_bits_truncate(0o555))?;
+        let fd = pid_dir.create("fd", FileType::Dir, InodeMode::from_bits_truncate(0o555))?;
         let fd = fd.as_any_ref().downcast_ref::<LockedProcFSInode>().unwrap();
         fd.0.lock().fdata.ftype = ProcFileType::ProcFdDir;
+
+        // fdinfo dir
+        let fdinfo = pid_dir.create(
+            "fdinfo",
+            FileType::Dir,
+            InodeMode::from_bits_truncate(0o555),
+        )?;
+        let fdinfo = fdinfo
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        fdinfo.0.lock().fdata.ftype = ProcFileType::ProcFdInfoDir;
         //todo: 创建其他文件
 
         return Ok(());
@@ -746,6 +679,7 @@ impl ProcFS {
         pid_dir.unlink("status")?;
         pid_dir.unlink("exe")?;
         pid_dir.rmdir("fd")?;
+        pid_dir.rmdir("fdinfo")?;
 
         // 查看进程文件是否还存在
         // let pf= pid_dir.find("status").expect("Cannot find status");
@@ -758,6 +692,51 @@ impl ProcFS {
 }
 
 impl LockedProcFSInode {
+    #[inline(never)]
+    fn dynamical_find_thread_self_ns(
+        &self,
+        ns_name: &str,
+    ) -> Result<Arc<dyn IndexNode>, SystemError> {
+        // Convert namespace name to type,validate early.
+        ThreadSelfNsFileType::try_from(ns_name)?;
+
+        let name = DName::from(ns_name);
+
+        // Fast-path: check if file already exists under the children map.
+        {
+            let guard = self.0.lock();
+            if let Some(existing) = guard.children.get(&name) {
+                return Ok(existing.clone());
+            }
+        }
+
+        // Slow-path: try to create the namespace file. In Linux these appear as
+        // symlinks whose contents look like "ipc:[4026531839]". For now we model
+        // them as regular procfs files and implement the textual target via
+        // readlink, while `open()` returns a namespace fd.
+        match self.create(
+            ns_name,
+            FileType::File,
+            InodeMode::from_bits_truncate(0o444),
+        ) {
+            Ok(ns_file) => Ok(ns_file),
+            Err(SystemError::EEXIST) => {
+                // Lost a concurrent race: another thread created the same entry
+                // between our initial check and create(). Look it up again and
+                // return the existing node instead of failing.
+                let guard = self.0.lock();
+                if let Some(existing) = guard.children.get(&name) {
+                    Ok(existing.clone())
+                } else {
+                    // Extremely unlikely: filesystem reported EEXIST but the
+                    // child is not present in the in-memory map. Treat as ENOENT.
+                    Err(SystemError::ENOENT)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn dynamical_find_fd(&self, fd: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         // ::log::info!("ProcFS: Dynamically opening fd files for current process.");
         let fd = fd.parse::<i32>().map_err(|_| SystemError::EINVAL)?;
@@ -765,19 +744,23 @@ impl LockedProcFSInode {
         let fd_table = pcb.fd_table();
         let fd_table = fd_table.read();
         let file = fd_table.get_file_by_fd(fd);
-        if file.is_some() {
+        if let Some(file) = file {
+            // 获取原始文件的 inode
+            let target_inode = file.inode();
+            drop(fd_table);
+
             let _ = self.unlink(&fd.to_string());
-            let fd_file = self.create(
-                &fd.to_string(),
-                FileType::SymLink,
-                ModeType::from_bits_truncate(0o444),
-            )?;
+            let fd_file = self.create(&fd.to_string(), FileType::SymLink, InodeMode::S_IRUGO)?;
             let fd_file_proc = fd_file
                 .as_any_ref()
                 .downcast_ref::<LockedProcFSInode>()
                 .unwrap();
-            fd_file_proc.0.lock().fdata.fd = fd;
-            fd_file_proc.0.lock().fdata.ftype = ProcFileType::ProcFdFile;
+            let mut guard = fd_file_proc.0.lock();
+            guard.fdata.fd = fd;
+            guard.fdata.ftype = ProcFileType::ProcFdFile;
+            // 存储原始文件的 inode，用于魔法链接
+            guard.fdata.target_inode = Some(target_inode);
+            drop(guard);
             return Ok(fd_file);
         } else {
             return Err(SystemError::ENOENT);
@@ -792,13 +775,75 @@ impl LockedProcFSInode {
         let res = fd_table.iter().map(|(fd, _)| fd.to_string()).collect();
         return Ok(res);
     }
+
+    fn dynamical_find_fdinfo(&self, fd: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
+        let fd_num = fd.parse::<i32>().map_err(|_| SystemError::EINVAL)?;
+        let pcb = ProcessManager::current_pcb();
+        let fd_table = pcb.fd_table();
+        let fd_table = fd_table.read();
+        let file = fd_table.get_file_by_fd(fd_num);
+        if file.is_some() {
+            drop(fd_table);
+
+            let _ = self.unlink(&fd_num.to_string());
+            // fdinfo 文件是普通文件，不是符号链接
+            let fdinfo_file =
+                self.create(&fd_num.to_string(), FileType::File, InodeMode::S_IRUGO)?;
+            let fdinfo_file_proc = fdinfo_file
+                .as_any_ref()
+                .downcast_ref::<LockedProcFSInode>()
+                .unwrap();
+            let mut guard = fdinfo_file_proc.0.lock();
+            guard.fdata.fd = fd_num;
+            guard.fdata.ftype = ProcFileType::ProcFdInfoFile;
+            drop(guard);
+            return Ok(fdinfo_file);
+        } else {
+            return Err(SystemError::ENOENT);
+        }
+    }
+
+    fn dynamical_list_fdinfo(&self) -> Result<Vec<String>, SystemError> {
+        // 与 fd 目录共享相同的列表逻辑
+        let pcb = ProcessManager::current_pcb();
+        let fd_table = pcb.fd_table();
+        let fd_table = fd_table.read();
+        let res = fd_table.iter().map(|(fd, _)| fd.to_string()).collect();
+        return Ok(res);
+    }
+}
+
+/// 为 `/proc/thread-self/ns/*` 节点构造 namespace fd 绑定的私有数据。
+#[inline(never)]
+fn make_thread_self_ns_file_private_data(ns_type: ThreadSelfNsFileType) -> FilePrivateData {
+    let pcb = ProcessManager::current_pcb();
+    let nsproxy = pcb.nsproxy();
+    let ns_data = match ns_type {
+        ThreadSelfNsFileType::Ipc => NamespaceFilePrivateData::Ipc(nsproxy.ipc_ns.clone()),
+        ThreadSelfNsFileType::Uts => NamespaceFilePrivateData::Uts(nsproxy.uts_ns.clone()),
+        ThreadSelfNsFileType::Mnt => NamespaceFilePrivateData::Mnt(nsproxy.mnt_ns.clone()),
+        ThreadSelfNsFileType::Net => NamespaceFilePrivateData::Net(nsproxy.net_ns.clone()),
+        ThreadSelfNsFileType::Pid => NamespaceFilePrivateData::Pid(pcb.active_pid_ns()),
+        ThreadSelfNsFileType::PidForChildren => {
+            NamespaceFilePrivateData::PidForChildren(nsproxy.pid_ns_for_children.clone())
+        }
+        ThreadSelfNsFileType::User => NamespaceFilePrivateData::User(pcb.cred().user_ns.clone()),
+        // time/cgroup namespace 暂未实现，退化为普通 user namespace 占位
+        ThreadSelfNsFileType::Time
+        | ThreadSelfNsFileType::TimeForChildren
+        | ThreadSelfNsFileType::Cgroup => {
+            NamespaceFilePrivateData::User(pcb.cred().user_ns.clone())
+        }
+    };
+    FilePrivateData::Namespace(ns_data)
 }
 
 impl IndexNode for LockedProcFSInode {
+    #[inline(never)]
     fn open(
         &self,
         mut data: SpinLockGuard<FilePrivateData>,
-        _mode: &FileMode,
+        _flags: &FileFlags,
     ) -> Result<(), SystemError> {
         // 加锁
         let mut inode: SpinLockGuard<ProcFSInode> = self.0.lock();
@@ -808,20 +853,37 @@ impl IndexNode for LockedProcFSInode {
         if let FileType::Dir = inode.metadata.file_type {
             return Ok(());
         }
-        let mut private_data = ProcfsFilePrivateData::new();
+        let mut proc_private = ProcfsFilePrivateData::new();
         // 根据文件类型获取相应数据
         let file_size = match proc_ty {
-            ProcFileType::ProcStatus => inode.open_status(&mut private_data)?,
-            ProcFileType::ProcMeminfo => inode.open_meminfo(&mut private_data)?,
-            ProcFileType::ProcExe => inode.open_exe(&mut private_data)?,
-            ProcFileType::ProcMounts => inode.open_mounts(&mut private_data)?,
-            ProcFileType::ProcVersion => inode.open_version(&mut private_data)?,
-            ProcFileType::ProcCpuinfo => inode.open_cpuinfo(&mut private_data)?,
+            ProcFileType::ProcStatus => inode.open_status(&mut proc_private)?,
+            ProcFileType::ProcMeminfo => inode.open_meminfo(&mut proc_private)?,
+            ProcFileType::ProcExe => inode.open_exe(&mut proc_private)?,
+            ProcFileType::ProcMounts => inode.open_mounts(&mut proc_private)?,
+            ProcFileType::ProcVersion => inode.open_version(&mut proc_private)?,
+            ProcFileType::ProcCpuinfo => inode.open_cpuinfo(&mut proc_private)?,
+            ProcFileType::ProcSelf => inode.open_self(&mut proc_private)?,
+            ProcFileType::ProcThreadSelfNsChild(ns_type) => {
+                // 仅用于计算文件大小；具体读写由 read_thread_self_ns_link 动态生成
+                open_thread_self_ns_file(ns_type, &mut proc_private)?
+            }
             ProcFileType::Default => inode.data.len() as i64,
-            ProcFileType::ProcSelf => inode.open_self(&mut private_data)?,
-            _ => 0,
+            ProcFileType::ProcKmsg
+            | ProcFileType::ProcFdDir
+            | ProcFileType::ProcFdFile
+            | ProcFileType::ProcFdInfoDir
+            | ProcFileType::ProcFdInfoFile
+            | ProcFileType::ProcThreadSelfNsRoot
+            | ProcFileType::ProcSysKernelPrintk => 0,
         };
-        *data = FilePrivateData::Procfs(private_data);
+
+        // 为不同类型的 procfs 节点设置文件私有数据
+        *data = match proc_ty {
+            ProcFileType::ProcThreadSelfNsChild(ns_type) => {
+                make_thread_self_ns_file_private_data(ns_type)
+            }
+            _ => FilePrivateData::Procfs(proc_private),
+        };
         // 更新metadata里面的文件大小数值
         inode.metadata.size = file_size;
         drop(inode);
@@ -892,6 +954,15 @@ impl IndexNode for LockedProcFSInode {
             ProcFileType::ProcExe => return inode.read_exe_link(buf, offset),
             ProcFileType::ProcSelf => return inode.read_self_link(buf),
             ProcFileType::ProcFdFile => return inode.read_fd_link(buf),
+            ProcFileType::ProcThreadSelfNsChild(ns_type) => {
+                return read_thread_self_ns_link(ns_type, buf, offset)
+            }
+
+            ProcFileType::ProcSysKernelPrintk => {
+                // 使用 PrintkSysctl 处理 /proc/sys/kernel/printk 文件读取
+                let buflen = buf.len().min(len);
+                return PrintkSysctl.read_to_buffer(&mut buf[..buflen]);
+            }
 
             _ => (),
         };
@@ -913,12 +984,32 @@ impl IndexNode for LockedProcFSInode {
 
     fn write_at(
         &self,
-        _offset: usize,
-        _len: usize,
-        _buf: &[u8],
+        offset: usize,
+        len: usize,
+        buf: &[u8],
         _data: SpinLockGuard<FilePrivateData>,
     ) -> Result<usize, SystemError> {
-        return Err(SystemError::ENOSYS);
+        if offset > 0 {
+            // 不支持随机写入
+            return Err(SystemError::EINVAL);
+        }
+
+        let inode = self.0.lock();
+
+        // 检查当前inode是否为一个文件夹，如果是的话，就返回错误
+        if inode.metadata.file_type == FileType::Dir {
+            return Err(SystemError::EISDIR);
+        }
+
+        // 根据文件类型处理写入
+        match inode.fdata.ftype {
+            ProcFileType::ProcSysKernelPrintk => {
+                // 使用 PrintkSysctl 处理 /proc/sys/kernel/printk 文件写入
+                let buflen = buf.len().min(len);
+                return PrintkSysctl.write_from_buffer(&buf[..buflen]);
+            }
+            _ => Err(SystemError::ENOSYS),
+        }
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
@@ -931,8 +1022,17 @@ impl IndexNode for LockedProcFSInode {
 
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let inode = self.0.lock();
-        let metadata = inode.metadata.clone();
-        return Ok(metadata);
+        let mut metadata = inode.metadata.clone();
+
+        // For /proc/thread-self/ns/*, dynamically expose the current namespace
+        // nsid as st_ino, matching Linux behaviour where stat() on these
+        // entries reflects the namespace identity.
+        if let ProcFileType::ProcThreadSelfNsChild(ns_type) = inode.fdata.ftype {
+            let ino = current_thread_self_ns_ino(ns_type);
+            metadata.inode_id = InodeId::new(ino);
+        }
+
+        Ok(metadata)
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<(), SystemError> {
@@ -962,7 +1062,7 @@ impl IndexNode for LockedProcFSInode {
         &self,
         name: &str,
         file_type: FileType,
-        mode: ModeType,
+        mode: InodeMode,
         data: usize,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
         // 获取当前inode
@@ -971,9 +1071,9 @@ impl IndexNode for LockedProcFSInode {
         if inode.metadata.file_type != FileType::Dir {
             return Err(SystemError::ENOTDIR);
         }
-        let name = DName::from(name);
+        let dname = DName::from(name);
         // 如果有重名的，则返回
-        if inode.children.contains_key(&name) {
+        if inode.children.contains_key(&dname) {
             return Err(SystemError::EEXIST);
         }
 
@@ -996,6 +1096,7 @@ impl IndexNode for LockedProcFSInode {
                     btime: PosixTimeSpec::default(),
                     file_type,
                     mode,
+                    flags: InodeFlags::empty(),
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
@@ -1006,15 +1107,30 @@ impl IndexNode for LockedProcFSInode {
                     pid: None,
                     ftype: ProcFileType::Default,
                     fd: -1,
+                    target_inode: None,
                 },
-                dname: name.clone(),
+                dname: dname.clone(),
             })));
 
-        // 初始化inode的自引用的weak指针
-        result.0.lock().self_ref = Arc::downgrade(&result);
+        {
+            // 初始化子 inode 自引用 weak 指针，并在必要时为
+            // /proc/thread-self/ns/* 节点预先设置正确的 ftype，避免并发下
+            // 其他线程在 children.map 可见但 ftype 仍为 Default 的中间态。
+            let mut child_guard = result.0.lock();
+            child_guard.self_ref = Arc::downgrade(&result);
+
+            // Special case: creating entries under /proc/thread-self/ns
+            if let ProcFileType::ProcThreadSelfNsRoot = inode.fdata.ftype {
+                if let FileType::File = file_type {
+                    // 名称必须是合法的 namespace 名称，否则直接返回错误并“回滚”创建。
+                    let ns_type = ThreadSelfNsFileType::try_from(name)?;
+                    child_guard.fdata.ftype = ProcFileType::ProcThreadSelfNsChild(ns_type);
+                }
+            }
+        }
 
         // 将子inode插入父inode的B树中
-        inode.children.insert(name, result.clone());
+        inode.children.insert(dname, result.clone());
 
         return Ok(result);
     }
@@ -1104,9 +1220,20 @@ impl IndexNode for LockedProcFSInode {
             }
 
             name => {
-                if self.0.lock().fdata.ftype == ProcFileType::ProcFdDir {
-                    return self.dynamical_find_fd(name);
+                let ftype = self.0.lock().fdata.ftype;
+                match ftype {
+                    ProcFileType::ProcFdDir => {
+                        return self.dynamical_find_fd(name);
+                    }
+                    ProcFileType::ProcFdInfoDir => {
+                        return self.dynamical_find_fdinfo(name);
+                    }
+                    ProcFileType::ProcThreadSelfNsRoot => {
+                        return self.dynamical_find_thread_self_ns(name);
+                    }
+                    _ => {}
                 }
+
                 // 在子目录项中查找
                 return Ok(self
                     .0
@@ -1174,12 +1301,25 @@ impl IndexNode for LockedProcFSInode {
         let mut keys = Vec::new();
         keys.push(String::from("."));
         keys.push(String::from(".."));
+        let ftype = self.0.lock().fdata.ftype;
 
-        if self.0.lock().fdata.ftype == ProcFileType::ProcFdDir {
-            // 对于 /proc/self/fd 目录，需要包含 "." 和 ".."，然后添加所有fd
-            let mut fd_list = self.dynamical_list_fd()?;
-            keys.append(&mut fd_list);
-            return Ok(keys);
+        match ftype {
+            ProcFileType::ProcFdDir => {
+                let mut fd_list = self.dynamical_list_fd()?;
+                keys.append(&mut fd_list);
+                return Ok(keys);
+            }
+            ProcFileType::ProcFdInfoDir => {
+                let mut fdinfo_list = self.dynamical_list_fdinfo()?;
+                keys.append(&mut fdinfo_list);
+                return Ok(keys);
+            }
+            ProcFileType::ProcThreadSelfNsRoot => {
+                keys.extend(ThreadSelfNsFileType::ALL_NAME.iter().map(|s| s.to_string()));
+
+                return Ok(keys);
+            }
+            _ => {}
         }
 
         keys.append(
@@ -1197,6 +1337,17 @@ impl IndexNode for LockedProcFSInode {
 
     fn dname(&self) -> Result<DName, SystemError> {
         Ok(self.0.lock().dname.clone())
+    }
+
+    fn special_node(&self) -> Option<super::vfs::SpecialNodeData> {
+        let guard = self.0.lock();
+        // 对于 /proc/self/fd/N 这种魔法链接，返回原始文件的 inode
+        if guard.fdata.ftype == ProcFileType::ProcFdFile {
+            if let Some(target_inode) = &guard.fdata.target_inode {
+                return Some(super::vfs::SpecialNodeData::Reference(target_inode.clone()));
+            }
+        }
+        None
     }
 }
 
@@ -1245,7 +1396,7 @@ pub fn procfs_init() -> Result<(), SystemError> {
         let root_inode = ProcessManager::current_mntns().root_inode();
         // procfs 挂载
         let mntfs = root_inode
-            .mkdir("proc", ModeType::from_bits_truncate(0o755))
+            .mkdir("proc", InodeMode::from_bits_truncate(0o755))
             .expect("Unabled to find /proc")
             .mount(procfs, MountFlags::empty())
             .expect("Failed to mount at /proc");
