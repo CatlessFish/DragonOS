@@ -12,7 +12,7 @@ use alloc::{
 use system_error::SystemError;
 
 use crate::{
-    arch::mm::LockedFrameAllocator,
+    arch::{mm::LockedFrameAllocator, MMArch},
     driver::base::device::device_number::DeviceNumber,
     filesystem::{
         procfs::{
@@ -34,10 +34,12 @@ use crate::{
         rwlock::RwLock,
         spinlock::{SpinLock, SpinLockGuard},
     },
-    mm::allocator::page_frame::FrameAllocator,
+    mm::{allocator::page_frame::FrameAllocator, MemoryManagementArch},
     process::{ProcessManager, ProcessState, RawPid},
     time::PosixTimeSpec,
 };
+
+use self::proc_maps::open_proc_maps;
 
 use super::vfs::{
     file::{FileFlags, FilePrivateData, NamespaceFilePrivateData},
@@ -48,7 +50,11 @@ use super::vfs::{
 pub mod klog;
 pub mod kmsg;
 mod proc_cpuinfo;
+mod proc_maps;
 mod proc_mounts;
+mod proc_pid_cmdline;
+mod proc_pid_stat;
+mod proc_pid_task;
 mod proc_thread_self_ns;
 mod proc_version;
 mod procfs_setup;
@@ -63,6 +69,8 @@ pub enum ProcFileType {
     ProcStatus,
     /// meminfo
     ProcMeminfo,
+    /// statm
+    ProcStatm,
     /// kmsg
     ProcKmsg,
     /// 可执行路径
@@ -76,14 +84,30 @@ pub enum ProcFileType {
     /// /proc/<pid>/fdinfo/<fd> 文件
     ProcFdInfoFile,
     ProcMounts,
+    /// /proc/<pid>/mountinfo
+    ProcMountInfo,
     /// /proc/version
     ProcVersion,
     /// /proc/cpuinfo
     ProcCpuinfo,
+    /// /proc/cmdline
+    ProcCmdline,
+    /// /proc/<pid>/cmdline（也覆盖 /proc/self/cmdline）
+    ProcPidCmdline,
+    /// /proc/<pid>/stat
+    ProcPidStat,
+    /// /proc/<pid>/task 目录
+    ProcPidTaskDir,
+    /// /proc/<pid>/task/<tid> 目录
+    ProcPidTaskTidDir,
+    /// /proc/<pid>/task/<tid>/stat 文件
+    ProcPidTaskTidStat,
     /// /proc/thread-self/ns itself
     ProcThreadSelfNsRoot,
     /// /proc/thread-self/ns/* namespace files
     ProcThreadSelfNsChild(ThreadSelfNsFileType),
+    /// /proc/<pid>/maps
+    ProcMaps,
     /// /proc/sys/kernel/printk
     ProcSysKernelPrintk,
     //todo: 其他文件类型
@@ -176,6 +200,8 @@ impl<'a> ProcFileCreationParamsBuilder<'a> {
 pub struct InodeInfo {
     ///进程的pid
     pid: Option<RawPid>,
+    /// 线程的 tid（用于 /proc/<pid>/task/<tid>）
+    tid: Option<RawPid>,
     ///文件类型
     ftype: ProcFileType,
     /// 文件描述符
@@ -189,6 +215,7 @@ impl core::fmt::Debug for InodeInfo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("InodeInfo")
             .field("pid", &self.pid)
+            .field("tid", &self.tid)
             .field("ftype", &self.ftype)
             .field("fd", &self.fd)
             .field("target_inode", &self.target_inode.is_some())
@@ -425,6 +452,43 @@ impl ProcFSInode {
         return Ok((data.len() * size_of::<u8>()) as i64);
     }
 
+    /// 打开 statm 文件（最小实现，占位返回七个字段）
+    fn open_statm(&self, pdata: &mut ProcfsFilePrivateData) -> Result<i64, SystemError> {
+        let target_pcb = if let Some(pid) = self.fdata.pid {
+            ProcessManager::find_task_by_vpid(pid).ok_or(SystemError::ESRCH)?
+        } else {
+            ProcessManager::current_pcb()
+        };
+
+        let size_pages = target_pcb
+            .basic()
+            .user_vm()
+            .map(|vm| {
+                let guard = vm.read();
+                // statm 第一列为总虚拟内存页数。
+                (guard
+                    .vma_usage_bytes()
+                    .saturating_add(MMArch::PAGE_SIZE - 1))
+                    >> MMArch::PAGE_SHIFT
+            })
+            .unwrap_or(0);
+
+        let data: &mut Vec<u8> = &mut pdata.data;
+        data.extend_from_slice(format!("{} 0 0 0 0 0 0\n", size_pages).as_bytes());
+        self.trim_string(data);
+        Ok((data.len() * size_of::<u8>()) as i64)
+    }
+
+    /// 打开 maps 文件（/proc/<pid>/maps）
+    #[inline(never)]
+    fn open_maps(&self, pdata: &mut ProcfsFilePrivateData) -> Result<i64, SystemError> {
+        let pid = self
+            .fdata
+            .pid
+            .expect("ProcFS: pid is None when opening 'maps' file.");
+        open_proc_maps(pid, pdata)
+    }
+
     // 打开 exe 文件
     fn open_exe(&self, _pdata: &mut ProcfsFilePrivateData) -> Result<i64, SystemError> {
         // 这个文件是一个软链接，直接返回0即可
@@ -473,9 +537,31 @@ impl ProcFSInode {
         let file = fd_table.get_file_by_fd(fd);
         if let Some(file) = file {
             let inode = file.inode();
-            let path = inode.absolute_path().unwrap();
-            let len = path.len().min(buf.len());
-            buf[..len].copy_from_slice(&path.as_bytes()[..len]);
+            let full = inode
+                .absolute_path()
+                .unwrap_or_else(|_| "unknown".to_string());
+
+            // chroot 视角：若目标在进程 fs root 下，则去掉真实前缀，变为以 "/" 为根的路径。
+            let pcb = ProcessManager::current_pcb();
+            let root_inode = pcb.fs_struct().root();
+            let root_prefix = root_inode
+                .absolute_path()
+                .unwrap_or_else(|_| "/".to_string());
+
+            let shown = if root_prefix != "/" {
+                if full == root_prefix {
+                    "/".to_string()
+                } else if full.starts_with(&(root_prefix.clone() + "/")) {
+                    full[root_prefix.len()..].to_string()
+                } else {
+                    full
+                }
+            } else {
+                full
+            };
+
+            let len = shown.len().min(buf.len());
+            buf[..len].copy_from_slice(&shown.as_bytes()[..len]);
             Ok(len)
         } else {
             return Err(SystemError::EBADF);
@@ -587,6 +673,7 @@ impl ProcFS {
                 fs: Weak::default(),
                 fdata: InodeInfo {
                     pid: None,
+                    tid: None,
                     ftype: ProcFileType::Default,
                     fd: -1,
                     target_inode: None,
@@ -647,6 +734,52 @@ impl ProcFS {
         exe_file.0.lock().fdata.pid = Some(pid);
         exe_file.0.lock().fdata.ftype = ProcFileType::ProcExe;
 
+        // statm 文件
+        let statm_binding = pid_dir.create("statm", FileType::File, InodeMode::S_IRUGO)?;
+        let statm_file = statm_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        statm_file.0.lock().fdata.pid = Some(pid);
+        statm_file.0.lock().fdata.ftype = ProcFileType::ProcStatm;
+
+        // stat 文件: /proc/<pid>/stat
+        let stat_binding = pid_dir.create("stat", FileType::File, InodeMode::S_IRUGO)?;
+        let stat_file = stat_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        stat_file.0.lock().fdata.pid = Some(pid);
+        stat_file.0.lock().fdata.ftype = ProcFileType::ProcPidStat;
+
+        // maps 文件
+        let maps_binding = pid_dir.create("maps", FileType::File, InodeMode::S_IRUGO)?;
+        let maps_file = maps_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        maps_file.0.lock().fdata.pid = Some(pid);
+        maps_file.0.lock().fdata.ftype = ProcFileType::ProcMaps;
+
+        // cmdline 文件: /proc/<pid>/cmdline（供 /proc/self/cmdline 使用）
+        let cmdline_binding = pid_dir.create("cmdline", FileType::File, InodeMode::S_IRUGO)?;
+        let cmdline_file = cmdline_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        cmdline_file.0.lock().fdata.pid = Some(pid);
+        cmdline_file.0.lock().fdata.ftype = ProcFileType::ProcPidCmdline;
+
+        // task dir: /proc/<pid>/task
+        let task_dir =
+            pid_dir.create("task", FileType::Dir, InodeMode::from_bits_truncate(0o555))?;
+        let task_dir = task_dir
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        task_dir.0.lock().fdata.pid = Some(pid);
+        task_dir.0.lock().fdata.ftype = ProcFileType::ProcPidTaskDir;
+
         // fd dir
         let fd = pid_dir.create("fd", FileType::Dir, InodeMode::from_bits_truncate(0o555))?;
         let fd = fd.as_any_ref().downcast_ref::<LockedProcFSInode>().unwrap();
@@ -663,6 +796,25 @@ impl ProcFS {
             .downcast_ref::<LockedProcFSInode>()
             .unwrap();
         fdinfo.0.lock().fdata.ftype = ProcFileType::ProcFdInfoDir;
+
+        // mounts file: /proc/<pid>/mounts （供 /proc/self/mounts 使用）
+        let mounts_binding = pid_dir.create("mounts", FileType::File, InodeMode::S_IRUGO)?;
+        let mounts_file = mounts_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        mounts_file.0.lock().fdata.pid = Some(pid);
+        mounts_file.0.lock().fdata.ftype = ProcFileType::ProcMounts;
+
+        // mountinfo file: /proc/<pid>/mountinfo
+        let mountinfo_binding = pid_dir.create("mountinfo", FileType::File, InodeMode::S_IRUGO)?;
+        let mountinfo_file = mountinfo_binding
+            .as_any_ref()
+            .downcast_ref::<LockedProcFSInode>()
+            .unwrap();
+        mountinfo_file.0.lock().fdata.pid = Some(pid);
+        mountinfo_file.0.lock().fdata.ftype = ProcFileType::ProcMountInfo;
+
         //todo: 创建其他文件
 
         return Ok(());
@@ -678,8 +830,14 @@ impl ProcFS {
         // 删除进程文件夹下文件
         pid_dir.unlink("status")?;
         pid_dir.unlink("exe")?;
+        let _ = pid_dir.unlink("stat");
+        let _ = pid_dir.rmdir("task");
         pid_dir.rmdir("fd")?;
         pid_dir.rmdir("fdinfo")?;
+        let _ = pid_dir.unlink("mounts");
+        let _ = pid_dir.unlink("mountinfo");
+        let _ = pid_dir.unlink("maps");
+        let _ = pid_dir.unlink("cmdline");
 
         // 查看进程文件是否还存在
         // let pf= pid_dir.find("status").expect("Cannot find status");
@@ -858,8 +1016,20 @@ impl IndexNode for LockedProcFSInode {
         let file_size = match proc_ty {
             ProcFileType::ProcStatus => inode.open_status(&mut proc_private)?,
             ProcFileType::ProcMeminfo => inode.open_meminfo(&mut proc_private)?,
+            ProcFileType::ProcStatm => inode.open_statm(&mut proc_private)?,
+            ProcFileType::ProcMaps => inode.open_maps(&mut proc_private)?,
+            ProcFileType::ProcCmdline => inode.open_cmdline(&mut proc_private)?,
+            ProcFileType::ProcPidCmdline => inode.open_pid_cmdline(&mut proc_private)?,
+            ProcFileType::ProcPidStat => inode.open_pid_stat(&mut proc_private)?,
+            ProcFileType::ProcPidTaskTidStat => inode.open_pid_task_tid_stat(&mut proc_private)?,
             ProcFileType::ProcExe => inode.open_exe(&mut proc_private)?,
             ProcFileType::ProcMounts => inode.open_mounts(&mut proc_private)?,
+            ProcFileType::ProcMountInfo => {
+                let s = proc_mounts::generate_mountinfo_content();
+                proc_private.data = s.into_bytes();
+                proc_private.data.len() as i64
+            }
+
             ProcFileType::ProcVersion => inode.open_version(&mut proc_private)?,
             ProcFileType::ProcCpuinfo => inode.open_cpuinfo(&mut proc_private)?,
             ProcFileType::ProcSelf => inode.open_self(&mut proc_private)?,
@@ -869,6 +1039,8 @@ impl IndexNode for LockedProcFSInode {
             }
             ProcFileType::Default => inode.data.len() as i64,
             ProcFileType::ProcKmsg
+            | ProcFileType::ProcPidTaskDir
+            | ProcFileType::ProcPidTaskTidDir
             | ProcFileType::ProcFdDir
             | ProcFileType::ProcFdFile
             | ProcFileType::ProcFdInfoDir
@@ -939,7 +1111,14 @@ impl IndexNode for LockedProcFSInode {
         match inode.fdata.ftype {
             ProcFileType::ProcStatus
             | ProcFileType::ProcMeminfo
+            | ProcFileType::ProcStatm
+            | ProcFileType::ProcMaps
+            | ProcFileType::ProcCmdline
+            | ProcFileType::ProcPidCmdline
+            | ProcFileType::ProcPidStat
+            | ProcFileType::ProcPidTaskTidStat
             | ProcFileType::ProcMounts
+            | ProcFileType::ProcMountInfo
             | ProcFileType::ProcVersion
             | ProcFileType::ProcCpuinfo => {
                 // 获取数据信息
@@ -1105,6 +1284,7 @@ impl IndexNode for LockedProcFSInode {
                 fs: inode.fs.clone(),
                 fdata: InodeInfo {
                     pid: None,
+                    tid: None,
                     ftype: ProcFileType::Default,
                     fd: -1,
                     target_inode: None,
@@ -1231,6 +1411,12 @@ impl IndexNode for LockedProcFSInode {
                     ProcFileType::ProcThreadSelfNsRoot => {
                         return self.dynamical_find_thread_self_ns(name);
                     }
+                    ProcFileType::ProcPidTaskDir => {
+                        return self.dynamical_find_task_tid(name);
+                    }
+                    ProcFileType::ProcPidTaskTidDir => {
+                        return self.dynamical_find_task_tid_child(name);
+                    }
                     _ => {}
                 }
 
@@ -1317,6 +1503,11 @@ impl IndexNode for LockedProcFSInode {
             ProcFileType::ProcThreadSelfNsRoot => {
                 keys.extend(ThreadSelfNsFileType::ALL_NAME.iter().map(|s| s.to_string()));
 
+                return Ok(keys);
+            }
+            ProcFileType::ProcPidTaskDir => {
+                let mut tids = self.dynamical_list_task_tids()?;
+                keys.append(&mut tids);
                 return Ok(keys);
             }
             _ => {}
