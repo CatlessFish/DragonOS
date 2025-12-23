@@ -13,6 +13,7 @@ use crate::{
 use super::TrapFrame;
 
 #[no_mangle]
+#[rapx::IsrEntry]
 unsafe extern "C" fn x86_64_do_irq(trap_frame: &mut TrapFrame, vector: u32) {
     // swapgs
 

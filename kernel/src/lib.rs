@@ -17,6 +17,8 @@
 #![feature(vec_into_raw_parts)]
 #![feature(linkage)]
 #![feature(panic_can_unwind)]
+#![feature(register_tool)]
+#![register_tool(rapx)]
 #![allow(
     static_mut_refs,
     non_local_definitions,

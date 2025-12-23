@@ -1,0 +1,14 @@
+#!/bin/bash
+
+# 捕获所有传递给脚本的参数
+INPUT="$@"
+
+cd src
+
+# 执行 cargo 命令，将 INPUT 参数传递给 cargo
+RUSTFLAGS="-C link-args=-znostart-stop-gc -Cforce-unwind-tables -Clink-arg=-Wl,eh_frame.ld -Cpanic=unwind" \
+cargo +nightly-2025-08-10 \
+-Z build-std=core,alloc,compiler_builtins \
+-Z build-std-features=compiler-builtins-mem \
+${INPUT} \
+-- --workspace --target x86_64-unknown-none

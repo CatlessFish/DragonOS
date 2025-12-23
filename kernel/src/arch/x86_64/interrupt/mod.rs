@@ -48,10 +48,13 @@ impl InterruptArch for X86_64InterruptArch {
 
         return Ok(());
     }
+
+    #[rapx::IntrApi(Type = Enable, Nested = false)]
     unsafe fn interrupt_enable() {
         sti();
     }
 
+    #[rapx::IntrApi(Type = Disable, Nested = false)]
     unsafe fn interrupt_disable() {
         cli();
     }

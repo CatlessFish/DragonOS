@@ -14,6 +14,7 @@ use system_error::SystemError;
 /// 实现了守卫的SpinLock, 能够支持内部可变性
 ///
 #[derive(Debug)]
+#[rapx::LockType(Name = "SpinLock")]
 pub struct SpinLock<T> {
     lock: AtomicBool,
     /// 自旋锁保护的数据
@@ -24,6 +25,7 @@ pub struct SpinLock<T> {
 /// 该守卫没有构造器，并且其信息均为私有的。我们只能通过SpinLock的lock()方法获得一个守卫。
 /// 因此我们可以认为，只要能够获得一个守卫，那么数据就在自旋锁的保护之下。
 #[derive(Debug)]
+#[rapx::LockGuardType(Name = "SpinLockGuard")]
 pub struct SpinLockGuard<'a, T: 'a> {
     lock: &'a SpinLock<T>,
     data: *mut T,
