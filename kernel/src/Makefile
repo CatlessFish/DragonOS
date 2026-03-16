@@ -47,6 +47,9 @@ else
 TOOLCHAIN ?= +nightly-2026-02-24
 endif
 
+RTOOL_DIR ?= /home/yuzhi/rtool
+RTOOL_BIN_DIR ?= $(RTOOL_DIR)/target/debug
+
 kernel_rust:
 	DRAGONOS_ACTUAL_BUILD=1 RUSTFLAGS="$(RUSTFLAGS)" INITRAM_PATH="$(INITRAM_PATH)" cargo $(TOOLCHAIN) $(CARGO_ZBUILD) build --release --target $(TARGET_JSON)
 
@@ -171,3 +174,15 @@ clean:
 .PHONY: check
 check:
 	RUSTFLAGS="$(RUSTFLAGS)" cargo $(TOOLCHAIN) $(CARGO_ZBUILD) check --workspace --message-format=json --target $(TARGET_JSON)
+
+.PHONY: rtool
+.PHONY: rtool-build
+rtool-build:
+	@if [ ! -f "$(RTOOL_DIR)/Cargo.toml" ]; then \
+		echo "Error: rtool repo not found at $(RTOOL_DIR)"; \
+		exit 1; \
+	fi
+	cd "$(RTOOL_DIR)" && RUSTFLAGS= RUSTDOCFLAGS= cargo build --bins
+
+rtool: rtool-build
+	PATH="$(RTOOL_BIN_DIR):$$PATH" RUSTFLAGS= RUSTDOCFLAGS= cargo $(TOOLCHAIN) rtool analyze deadlock -- $(CARGO_ZBUILD)  --target $(TARGET_JSON)

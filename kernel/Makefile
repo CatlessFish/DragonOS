@@ -8,6 +8,9 @@ else
 export TOOLCHAIN := +nightly-2026-02-24
 endif
 
+export RTOOL_DIR ?= /home/yuzhi/rtool
+export RTOOL_BIN_DIR ?= $(RTOOL_DIR)/target/debug
+
 # export ARCH ?= x86_64
 # 如果是x86_64, 则使用x86_64-unknown-none.json作为target
 ifeq ($(ARCH), x86_64)
@@ -45,6 +48,10 @@ endif
 .PHONY: check
 check: ECHO
 	$(MAKE) -C src check ARCH=$(ARCH)
+
+.PHONY: rtool
+rtool: ECHO
+	$(MAKE) -C src rtool ARCH=$(ARCH) RTOOL_DIR="$(RTOOL_DIR)" RTOOL_BIN_DIR="$(RTOOL_BIN_DIR)"
 
 test:
 # 测试内核库
